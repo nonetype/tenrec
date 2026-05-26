@@ -12,11 +12,17 @@ DefaultPropertyAttribute = "__operation_properties__"
 
 
 class OperationProperties:
-    def __init__(self, options: list[OperationParameterBase] | None = None, unsafe: bool = False) -> None:
+    def __init__(
+        self,
+        options: list[OperationParameterBase] | None = None,
+        unsafe: bool = False,
+        thread_safe: bool = False,
+    ) -> None:
         if options is None:
             options = []
         self.options = options
         self.unsafe = unsafe
+        self.thread_safe = thread_safe
 
     def hook_prepare_tool_definition(self, function: Callable) -> tuple[inspect.Signature, dict]:
         func = function.__func__ if inspect.ismethod(function) else function
@@ -72,10 +78,22 @@ class OperationProperties:
         setattr(function, DefaultPropertyAttribute, self)
 
 
-def operation(*, options: list[OperationParameterBase] | None = None, unsafe: bool = False) -> Callable:
+def operation(
+    *,
+    options: list[OperationParameterBase] | None = None,
+    unsafe: bool = False,
+    thread_safe: bool = False,
+) -> Callable:
     """Operation wrapper, responsible for setting the mcp properties on the function such that the server can prepare the tools correctly.
 
-    :param options: Parameter options for the operation
+    :param options: Parameter options for the operation.
+    :param unsafe: Marks the operation as making destructive changes.
+    :param thread_safe: When True, the dispatcher skips MainThreadExecutor
+        routing and runs the operation directly on the FastMCP worker thread.
+        Set this only on operations that do NOT call into the IDA Pro API
+        (pure Python state access, session registry mutations, status reads).
+        Defaults to False — preserves the legacy "everything goes through
+        the main thread" behavior.
     :return:
     """
     if options is None:
@@ -86,7 +104,7 @@ def operation(*, options: list[OperationParameterBase] | None = None, unsafe: bo
         def wrapper(self, *args: tuple[Any, ...], **kwargs: dict[str, Any]):  # noqa: ANN001, ANN202
             return func(self, *args, **kwargs)
 
-        properties = OperationProperties(options=options, unsafe=unsafe)
+        properties = OperationProperties(options=options, unsafe=unsafe, thread_safe=thread_safe)
         properties.set_to_function(wrapper)
         return wrapper
 

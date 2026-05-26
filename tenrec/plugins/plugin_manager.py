@@ -1,6 +1,8 @@
 import inspect
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import wraps
 from typing import Any
 
@@ -11,6 +13,29 @@ from mcp.server import FastMCP
 from tenrec.main_thread import MainThreadExecutor
 from tenrec.plugins.models import PluginBase
 from tenrec.plugins.models.operation import OperationProperties
+
+
+def _read_op_timeout_s() -> float | None:
+    """Read the per-call main-thread wait budget from the environment.
+
+    ``TENREC_OP_TIMEOUT_S`` (float, seconds) caps how long a worker thread
+    will wait for the main thread to deliver the result of an IDA-touching
+    operation. When the budget is exceeded, the dispatcher returns a
+    ``{"status": "busy"}`` envelope instead of blocking past the MCP
+    transport's per-call response window. Set to ``0`` or unset to keep
+    the legacy unbounded-wait behavior.
+    """
+    raw = os.environ.get("TENREC_OP_TIMEOUT_S", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Ignoring malformed TENREC_OP_TIMEOUT_S={!r}", raw)
+        return None
+    if value <= 0:
+        return None
+    return value
 
 
 class PluginManager:
@@ -95,11 +120,33 @@ class PluginManager:
                 return function(*bound.args, **bound.kwargs)
 
             try:
-                # Route IDA API calls to the main thread. FastMCP dispatches
-                # sync handlers to a worker thread pool, but IDA requires all
-                # API calls to originate from the main thread.
-                result = MainThreadExecutor.instance().execute(_call)
+                if properties.thread_safe:
+                    # Pure-Python op that does not touch the IDA API — run
+                    # directly on the worker thread so it stays responsive
+                    # while the main thread is busy with a long IDA load.
+                    result = _call()
+                else:
+                    # Route IDA API calls to the main thread. FastMCP dispatches
+                    # sync handlers to a worker thread pool, but IDA requires all
+                    # API calls to originate from the main thread.
+                    result = MainThreadExecutor.instance().execute(
+                        _call, timeout=_read_op_timeout_s()
+                    )
                 return properties.hook_post_call(context, result)
+            except FuturesTimeoutError:
+                # The main thread is busy with another IDA operation that
+                # is taking longer than TENREC_OP_TIMEOUT_S. The submitted
+                # future keeps executing; the client can retry this call
+                # later once the in-flight work completes.
+                return {
+                    "status": "busy",
+                    "error": (
+                        "Main thread is busy with another IDA operation "
+                        "(likely a long-running database load). Retry this "
+                        "call later or poll server_list_sessions to observe "
+                        "session status."
+                    ),
+                }
             except Exception as e:
                 return {"exception": type(e).__name__, "value": str(e)}
 

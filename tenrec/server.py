@@ -106,17 +106,37 @@ class Server(PluginBase):
         finally:
             server_thread.join(timeout=5)
 
-    @operation()
+    @operation(thread_safe=True)
     def new_session(
         self,
         file: str,
         options: IdaCommandOptions | None = None,
+        wait: bool = False,
     ) -> dict:
         """Creates a new session from the given file.
 
+        The IDA Pro database load for a large stripped binary can take
+        tens of minutes. The MCP transport between server and client
+        usually has a per-call response timeout that is far shorter
+        than that. To stay responsive, this operation defaults to
+        ``wait=False`` — it creates the Session object, schedules the
+        IDA ``database.open()`` call on the main thread executor, and
+        returns immediately with ``status=OPENING`` (or ``WAITING`` if
+        the main thread has not picked up the open yet). Poll
+        :func:`list_sessions` to observe the transition to ``READY``.
+
+        Pass ``wait=True`` to preserve the legacy synchronous behavior —
+        the call will block on the worker thread until the IDA load
+        completes.
+
         :param file: The file to create the session from.
         :param options: The options to use for the session.
-        :return: Session metadata.
+        :param wait: When True, block until the IDA database is fully
+            loaded (legacy behavior). When False (default), schedule
+            the load on the main thread and return immediately so the
+            MCP response makes the per-call timeout.
+        :return: Session metadata. ``status`` reflects the load state
+            at the moment of the response.
         :raises ValueError: If a session for the given file already exists.
         """
         if not options:
@@ -127,22 +147,41 @@ class Server(PluginBase):
                 msg = f"Session for {file} already exists"
                 raise ValueError(msg)
 
-        # Close the current session if one is open
+        # Close the current session if one is open. Routed through the
+        # main-thread executor because ida.database.close() is an IDA
+        # API call and would otherwise crash a worker thread.
         if self._current_session != "":
             current_session = self._sessions.get(self._current_session)
             if current_session and current_session.database.is_open():
-                current_session.database.close()
+                MainThreadExecutor.instance().execute(current_session.database.close)
 
         session = Session(file, options)
         self._sessions[session.id] = session
         self.update_session_id(session.id)
-        session.database.open(analyze=True, force=True)
-        logger.info("Created new session {} for file {}", session.id, file)
+
+        def _open() -> None:
+            session.database.open(analyze=True, force=True)
+
+        if wait:
+            # Legacy synchronous path — block this worker thread on the
+            # main-thread future until the IDA database is loaded.
+            MainThreadExecutor.instance().execute(_open)
+        else:
+            # Fire-and-forget: schedule the IDA load on the main thread
+            # and return immediately so the MCP client receives a fast
+            # response. The submitted future is intentionally discarded —
+            # consumers poll ``list_sessions`` for the readiness signal.
+            MainThreadExecutor.instance().submit(_open)
+        logger.info("Created new session {} for file {} (wait={})", session.id, file, wait)
         return session.__dict__
 
-    @operation()
+    @operation(thread_safe=True)
     def list_sessions(self) -> dict[str, list[Any]]:
         """List all sessions.
+
+        Reads the in-memory session registry only — does not call into the
+        IDA Pro API — so it stays responsive even when the main thread is
+        busy with a long-running session load.
 
         :return: A list of session metadata.
         """

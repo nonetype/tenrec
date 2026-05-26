@@ -33,15 +33,35 @@ class MainThreadExecutor:
         self._queue.put((fn, args, kwargs, future))
         return future
 
-    def execute(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+    def execute(
+        self,
+        fn: Callable,
+        *args: Any,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Submit work to the main thread and block until complete.
 
         If already on the main thread, execute directly.
+
+        :param fn: The callable to dispatch.
+        :param args: Positional arguments forwarded to ``fn``.
+        :param timeout: Optional seconds to wait for the main-thread
+            queue to deliver the result. When the main thread is busy
+            with another long-running IDA operation, this prevents the
+            worker thread from blocking past the MCP transport's
+            per-call response window. Raises
+            ``concurrent.futures.TimeoutError`` on expiry — the future
+            keeps running so the result is not lost. ``None`` preserves
+            the legacy unbounded-wait behavior.
+        :param kwargs: Keyword arguments forwarded to ``fn``.
+        :return: The result of ``fn(*args, **kwargs)`` executed on the
+            main thread.
         """
         if threading.current_thread() is threading.main_thread():
             return fn(*args, **kwargs)
         future = self.submit(fn, *args, **kwargs)
-        return future.result()
+        return future.result(timeout=timeout)
 
     def run_forever(self) -> None:
         """Run on the main thread, processing work items until stopped."""
